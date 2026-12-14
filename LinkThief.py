@@ -1,47 +1,44 @@
 #!/usr/bin/env python3
 """
-LinkThief — LinkedIn-to-email enumeration via SerpAPI.
+LinkThief, LinkedIn-to-email enumeration via SerpAPI.
 
 Given a business name, LinkThief searches public LinkedIn profile results
-(site:linkedin.com/in "<business>") through SerpAPI, parses each profile slug
-into a first/last name, and generates candidate corporate email addresses using
-a configurable format.
+(site:linkedin.com/in "<business>") through SerpAPI, reads the name, role and
+summary that LinkedIn exposes in each search result, and generates candidate
+corporate email addresses.
 
-Design principles:
-  1. EVERY result URL is saved (one CSV row per URL) so the operator can audit —
-     nothing is silently dropped. False negatives stay visible for review.
-  2. Messy slugs are CATEGORIZED, not discarded:
-       - clean          : first-last
-       - initial_trunc  : first-l  (single-letter last name)
-       - credential     : first-last-md / first-l-phd ... (trailing credential)
-       - rejected       : any slug whose name tokens contain a digit, or that
-                          otherwise can't be turned into a clean first/last
-                          (URL saved with a reason instead of a bad guess).
-  3. LinkedIn appends a disambiguation serial to many slugs (e.g.
-     'john-smith-4a2b9c'); the trailing serial is stripped before parsing so
-     those profiles parse cleanly instead of being rejected wholesale.
-  4. Optional company-page auto-discovery: given a domain, LinkThief can find the
-     linkedin.com/company/<slug> page (filtering out /in/ and /jobs/), with a
-     confirmation prompt.
+Every result is written to a CSV, tagged by category, so the operator can audit
+what was kept, altered, or rejected (nothing is dropped silently). A plain spray
+list of every generated address is written alongside it.
 
-This is DISCOVERY ONLY. It generates candidate addresses from public LinkedIn
-result titles/URLs. It does NOT send mail, verify addresses, or test credentials.
-Use it only against organizations you are authorized to assess.
+Categories:
+  clean          first-last
+  initial_trunc  first-l (single-letter last name)
+  credential     first-last-md, first-l-phd ... (trailing credential)
+  rejected       a name that cannot be formed cleanly (saved with a reason)
+
+This is DISCOVERY ONLY. It reads public LinkedIn result titles, URLs and
+summaries and generates candidate addresses. It does NOT send mail, verify
+addresses, or test credentials. Use it only against organizations you are
+authorized to assess.
 
 Requirements:
-    pip install google-search-results
-    (provides the `serpapi` module; get an API key at https://serpapi.com)
+    pip install serpapi
+    (official SerpApi client; get an API key at https://serpapi.com)
 
 Usage:
     export SERPAPI_KEY="your_key_here"
     python3 LinkThief.py --business "Acme Corp" --email-domain acme.com \
         --format "{f}{last}" --out ./results
 
-    # or discover the company page from a domain first:
+    # omit --format to generate the common patterns for every name:
+    python3 LinkThief.py --business "Acme Corp" --email-domain acme.com
+
+    # discover the company page from a domain:
     python3 LinkThief.py --discover-company --domain acme.com
 
-Author: (your name here)
-License: (your choice — MIT recommended for a solo release)
+Author: Fulcanelli Rosetta
+License: GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """
 from __future__ import annotations
 
@@ -56,19 +53,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 try:
-    from serpapi import search as serp_search
+    import serpapi
 except Exception:
-    serp_search = None
+    serpapi = None
 
 
-# ---- name-token vocabulary ----
 HONORIFICS = {"mr", "mrs", "ms", "miss", "mx", "dr", "prof", "sir", "madam", "dame"}
 CREDENTIALS = {
     "jr", "sr", "ii", "iii", "iv", "v", "md", "phd", "dds", "dvm", "esq", "mba",
     "pe", "rn", "cpa", "do", "jd", "pmp", "msn", "np", "pa", "edd", "psyd",
 }
-PARTICLES = {"da", "de", "del", "della", "der", "di", "du", "la", "le", "los",
-             "las", "van", "von", "st", "san", "santa"}
+
+# Patterns used when the operator does not supply --format.
+DEFAULT_FORMATS = ["{first}.{last}", "{f}{last}", "{first}{last}",
+                   "{first}", "{f}.{last}", "{first}{l}"]
 
 
 def strip_accents(s: str) -> str:
@@ -84,7 +82,7 @@ def normalize_for_email(s: str) -> str:
 
 
 def render_email(fmt: str, first: str, last: str, email_domain: str) -> str:
-    """Render an email from a format string. Tokens: {first} {last} {f} {l}."""
+    """Render one email from a format string. Tokens: {first} {last} {f} {l}."""
     f, l = normalize_for_email(first), normalize_for_email(last)
     mapping = {"first": f, "last": l, "f": f[:1], "l": l[:1]}
     out = fmt
@@ -95,13 +93,39 @@ def render_email(fmt: str, first: str, last: str, email_domain: str) -> str:
     return out
 
 
+def emails_for(formats: list[str], first: str, last: str,
+               email_domain: str) -> list[str]:
+    """Render every format for one name, de-duplicated, order preserved."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for fmt in formats:
+        try:
+            e = render_email(fmt, first, last, email_domain)
+        except Exception:  # noqa: BLE001
+            continue
+        if e and e not in seen:
+            seen.add(e)
+            out.append(e)
+    return out
+
+
+@dataclass
+class Hit:
+    url: str
+    title: str = ""
+    snippet: str = ""
+
+
 @dataclass
 class EmailRow:
     category: str          # clean | initial_trunc | credential | rejected
     linkedin_url: str
     parsed_first: str = ""
     parsed_last: str = ""
-    attempted_email: str = ""
+    name_source: str = ""  # title | slug
+    headline: str = ""     # role/company text from the result title
+    about: str = ""        # result snippet
+    attempted_emails: str = ""
     reason: str = ""
 
 
@@ -115,58 +139,31 @@ def _has_digit(tok: str) -> bool:
     return any(c.isdigit() for c in tok)
 
 
-def classify_slug(slug: str) -> tuple[str, str, str, str]:
-    """Classify a LinkedIn slug and extract (category, first, last, reason).
+def name_from_tokens(tokens: list[str]) -> tuple[str, str, str, str]:
+    """Turn name tokens into (category, first, last, reason).
 
-    Rules:
-      - split on '-'.
-      - Strip a TRAILING serial token (LinkedIn's disambiguation suffix) first.
-      - If ANY remaining name token contains a digit, reject.
-      - Strip a leading honorific and a trailing credential.
-      - first-last            -> clean
-      - first-l (1-char last) -> initial_trunc
-      - first-(l|last)-<cred> -> credential
-      - everything else       -> rejected with reason.
+    Strips a trailing LinkedIn serial, a leading honorific and a trailing
+    credential. Any digit left in a name token rejects the name.
     """
-    if not slug:
-        return ("rejected", "", "", "empty slug")
-
-    raw = slug.lower().strip()
-    tokens = [t for t in raw.split("-") if t]
+    tokens = [t for t in tokens if t]
     if not tokens:
-        return ("rejected", "", "", "no tokens")
-
-    # LinkedIn appends a disambiguation serial to many slugs, e.g.
-    # 'john-smith-4a2b9c' or 'john-smith-1a2'. Strip a TRAILING token that is a
-    # serial (contains a digit) before the digit check, so these parse cleanly
-    # instead of being rejected wholesale. Only the LAST token is treated this
-    # way — a digit in a middle token still rejects.
+        return ("rejected", "", "", "no name tokens")
     if len(tokens) > 2 and _has_digit(tokens[-1]):
         tokens = tokens[:-1]
-
-    # Any digit remaining in the (now serial-stripped) name tokens => reject.
     if any(_has_digit(t) for t in tokens):
-        return ("rejected", "", "", "slug contains digit(s) / serial")
-
-    # drop leading honorific
-    if tokens and tokens[0] in HONORIFICS:
+        return ("rejected", "", "", "name contains digit(s) / serial")
+    if tokens[0] in HONORIFICS:
         tokens = tokens[1:]
-
-    # detect & strip a trailing credential token
     credential = ""
     if tokens and tokens[-1] in CREDENTIALS:
         credential = tokens[-1]
         tokens = tokens[:-1]
-
     if len(tokens) < 2:
         return ("rejected", "", "", "insufficient name tokens after cleanup")
-
     first = tokens[0]
     last_tokens = tokens[1:]
     last = " ".join(last_tokens)
-
     is_initial = (len(last_tokens) == 1 and len(last_tokens[0]) == 1)
-
     if credential:
         return ("credential", first, last, f"trailing credential '{credential}'")
     if is_initial:
@@ -174,39 +171,170 @@ def classify_slug(slug: str) -> tuple[str, str, str, str]:
     return ("clean", first, last, "")
 
 
-def discover_company_url(domain: str, api_key: str, business: str = "",
-                         assume_yes: bool = False) -> str:
-    """Auto-discover the LinkedIn COMPANY page URL from a domain.
+def classify_slug(slug: str) -> tuple[str, str, str, str]:
+    """Classify a LinkedIn URL slug into (category, first, last, reason)."""
+    if not slug:
+        return ("rejected", "", "", "empty slug")
+    return name_from_tokens(slug.lower().strip().split("-"))
 
-    Queries SerpAPI with the DOMAIN (the strong disambiguator) + linkedin.com,
-    filters results for the linkedin.com/company/<slug> pattern — skipping /in/
-    profiles, /jobs/ posts, and aggregators — rebuilds the canonical
-    https://www.linkedin.com/company/<slug>/ and (unless assume_yes) asks the
-    operator to confirm before returning it.
 
-    Returns the confirmed canonical URL, or "" if none found / declined.
+def tokens_from_name(name: str) -> list[str]:
+    """Split a human name string into lowercased alphabetic tokens."""
+    name = strip_accents(name).lower().replace("'", "")
+    name = re.sub(r"[^a-z\s-]", " ", name)
+    return [p for p in re.split(r"[\s-]+", name) if p]
+
+
+def parse_title(title: str) -> tuple[str, str]:
+    """Split a LinkedIn result title into (name, headline).
+
+    Titles look like 'First Last - Role - Company | LinkedIn'. Returns the name
+    segment and the remaining role/company text (may be empty).
     """
-    if serp_search is None:
-        print("[LinkThief] serpapi not installed (pip install google-search-results)")
+    if not title:
+        return ("", "")
+    head = re.split(r"\s*[|·]\s*", title)[0].strip()  # drop '| LinkedIn' tail
+    head = re.sub(r"^\(\d+\)\s*", "", head)                # drop '(3)' notif count
+    parts = [p.strip() for p in head.split(" - ") if p.strip()]
+    if not parts:
+        return ("", "")
+    return (parts[0], " - ".join(parts[1:]))
+
+
+def build_rows(hits: list[Hit], formats: list[str],
+               email_domain: str) -> list[EmailRow]:
+    rows: list[EmailRow] = []
+    for h in hits:
+        name, headline = parse_title(h.title)
+        category, first, last, reason, source = ("rejected", "", "", "", "")
+        if name:
+            category, first, last, reason = name_from_tokens(tokens_from_name(name))
+            source = "title"
+        if category == "rejected":
+            s_cat, s_first, s_last, s_reason = classify_slug(slug_from_url(h.url))
+            if s_cat != "rejected":
+                category, first, last, reason, source = \
+                    s_cat, s_first, s_last, s_reason, "slug"
+            elif not name:
+                reason = s_reason
+        row = EmailRow(category=category, linkedin_url=h.url,
+                       parsed_first=first, parsed_last=last, name_source=source,
+                       headline=headline, about=h.snippet, reason=reason)
+        if category != "rejected" and first and last:
+            row.attempted_emails = ";".join(
+                emails_for(formats, first, last, email_domain))
+        rows.append(row)
+    return rows
+
+
+CSV_COLUMNS = ["category", "linkedin_url", "parsed_first", "parsed_last",
+               "name_source", "headline", "about", "attempted_emails", "reason"]
+
+_CAT_ORDER = {"clean": 0, "initial_trunc": 1, "credential": 2, "rejected": 3}
+
+
+def write_csv(rows: list[EmailRow], csv_path: Path) -> None:
+    ordered = sorted(rows, key=lambda r: (_CAT_ORDER.get(r.category, 9),
+                                          r.parsed_last, r.parsed_first,
+                                          r.linkedin_url))
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        w.writeheader()
+        for r in ordered:
+            w.writerow({k: getattr(r, k) for k in CSV_COLUMNS})
+
+
+def write_email_list(rows: list[EmailRow], path: Path) -> int:
+    """Write every generated address, one per line, de-duplicated and sorted."""
+    seen: set[str] = set()
+    for r in rows:
+        if not r.attempted_emails:
+            continue
+        for e in r.attempted_emails.split(";"):
+            e = e.strip()
+            if e:
+                seen.add(e)
+    emails = sorted(seen)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(emails))
+        if emails:
+            f.write("\n")
+    return len(emails)
+
+
+def make_client(api_key: str):
+    return serpapi.Client(api_key=api_key) if serpapi is not None else None
+
+
+def search_with_backoff(client, params: dict, max_retries: int = 4) -> dict:
+    """Call client.search; retry with exponential backoff on 503 / rate limits.
+
+    SerpAPI (via Google) throttles aggressively; a fixed fast cadence trips 503s.
+    Returns {} if all retries fail so the caller degrades instead of crashing.
+    """
+    delay = 2.0
+    for attempt in range(max_retries + 1):
+        try:
+            res = client.search(params)
+            err = res.get("error") or "" if hasattr(res, "get") else ""
+            if err and any(s in err.lower()
+                           for s in ("503", "rate", "too many", "temporarily")):
+                raise RuntimeError(err)
+            return res
+        except Exception as e:  # noqa: BLE001
+            if attempt >= max_retries:
+                print(f"[LinkThief] SerpAPI still failing after {max_retries} "
+                      f"retries ({e}); stopping pagination early")
+                return {}
+            print(f"[LinkThief] SerpAPI throttled/error ({e}); backing off "
+                  f"{delay:.0f}s (retry {attempt + 1}/{max_retries})")
+            time.sleep(delay)
+            delay *= 2
+    return {}
+
+
+def linkedin_search(client, business: str, max_results: int,
+                    sleep_s: float) -> list[Hit]:
+    """Return unique linkedin.com/in/ hits (url, title, snippet) for a business."""
+    query = f'site:linkedin.com/in "{business}"'
+    seen: set[str] = set()
+    hits: list[Hit] = []
+    for start in range(0, max_results, 10):
+        print(f"[+] (linkedin) offset {start}")
+        params = {"engine": "google", "q": query, "start": start, "num": 10}
+        results = search_with_backoff(client, params)
+        organic = results.get("organic_results", []) if hasattr(results, "get") else []
+        if not organic:
+            break
+        for r in organic:
+            link = (r.get("link") or "").strip()
+            if "linkedin.com/in/" in link and link not in seen:
+                seen.add(link)
+                hits.append(Hit(url=link,
+                                title=(r.get("title") or "").strip(),
+                                snippet=(r.get("snippet") or "").strip()))
+        time.sleep(sleep_s)
+    return hits
+
+
+def discover_company_url(client, domain: str, business: str = "",
+                         assume_yes: bool = False) -> str:
+    """Discover the linkedin.com/company page URL from a domain, with a prompt."""
+    if client is None:
+        print("[LinkThief] serpapi not installed (pip install serpapi)")
         return ""
-    query = f"{domain} linkedin.com"
-    if business:
-        query = f"{business} {domain} linkedin.com"
-    try:
-        params = {"engine": "google", "q": query, "api_key": api_key,
-                  "start": 0, "num": 10}
-        results = serp_search(params)
-    except Exception as e:  # noqa: BLE001
-        print(f"[LinkThief] company-URL discovery search failed: {e}")
-        return ""
-    organic = results.get("organic_results", [])
+    query = f"{business} {domain} linkedin.com".strip() if business \
+        else f"{domain} linkedin.com"
+    results = search_with_backoff(
+        client, {"engine": "google", "q": query, "start": 0, "num": 10})
+    organic = results.get("organic_results", []) if hasattr(results, "get") else []
     slug = ""
     for r in organic:
         link = (r.get("link") or "").strip()
         m = re.search(r"linkedin\.com/company/([^/?#]+)", link, re.I)
         if m:
             slug = m.group(1).strip("/")
-            break  # first company-pattern hit wins
+            break
     if not slug:
         print(f"[LinkThief] no linkedin.com/company/<slug> found for {domain}")
         return ""
@@ -223,86 +351,25 @@ def discover_company_url(domain: str, api_key: str, business: str = "",
     return canonical
 
 
-def linkedin_search(business: str, api_key: str, max_results: int,
-                    sleep_s: float) -> list[str]:
-    """Return the list of unique linkedin.com/in/ URLs for the business."""
-    if serp_search is None:
-        raise RuntimeError("serpapi not installed "
-                           "(pip install google-search-results)")
-    query = f'site:linkedin.com/in "{business}"'
-    seen: set[str] = set()
-    urls: list[str] = []
-    for start in range(0, max_results, 10):
-        print(f"[+] (linkedin) offset {start}")
-        params = {"engine": "google", "q": query, "api_key": api_key,
-                  "start": start, "num": 10}
-        results = serp_search(params)
-        organic = results.get("organic_results", [])
-        if not organic:
-            break   # early termination: no more results
-        for r in organic:
-            link = (r.get("link") or "").strip()
-            if "linkedin.com/in/" in link and link not in seen:
-                seen.add(link)
-                urls.append(link)
-        time.sleep(sleep_s)
-    return urls
-
-
-def build_rows(urls: list[str], email_format: str,
-               email_domain: str) -> list[EmailRow]:
-    rows: list[EmailRow] = []
-    for url in urls:
-        slug = slug_from_url(url)
-        category, first, last, reason = classify_slug(slug)
-        row = EmailRow(category=category, linkedin_url=url,
-                       parsed_first=first, parsed_last=last, reason=reason)
-        if category != "rejected" and first and last:
-            try:
-                row.attempted_email = render_email(email_format, first, last,
-                                                   email_domain)
-            except Exception as e:  # noqa: BLE001
-                row.category = "rejected"
-                row.reason = f"email render failed: {e}"
-        rows.append(row)
-    return rows
-
-
-CSV_COLUMNS = ["category", "linkedin_url", "parsed_first", "parsed_last",
-               "attempted_email", "reason"]
-
-# output ordering: clean first, then altered forms, then rejected
-_CAT_ORDER = {"clean": 0, "initial_trunc": 1, "credential": 2, "rejected": 3}
-
-
-def write_csv(rows: list[EmailRow], csv_path: Path) -> None:
-    ordered = sorted(rows, key=lambda r: (_CAT_ORDER.get(r.category, 9),
-                                          r.parsed_last, r.parsed_first,
-                                          r.linkedin_url))
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-        w.writeheader()
-        for r in ordered:
-            w.writerow({k: getattr(r, k) for k in CSV_COLUMNS})
-
-
-def process(business: str, email_domain: str, email_format: str,
-            api_key: str, outdir, max_results: int = 300,
-            sleep_s: float = 1.0) -> Path:
+def process(client, business: str, email_domain: str, formats: list[str],
+            outdir, max_results: int = 300, sleep_s: float = 1.0) -> Path:
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    urls = linkedin_search(business, api_key, max_results, sleep_s)
-    print(f"[LinkThief] {len(urls)} unique LinkedIn URLs")
-    rows = build_rows(urls, email_format, email_domain)
+    hits = linkedin_search(client, business, max_results, sleep_s)
+    print(f"[LinkThief] {len(hits)} unique LinkedIn URLs")
+    rows = build_rows(hits, formats, email_domain)
     safe = re.sub(r"[^\w.-]+", "_", business).strip("_") or "business"
     csv_path = outdir / f"linkthief_{safe}.csv"
     write_csv(rows, csv_path)
+    emails_path = outdir / f"linkthief_{safe}_emails.txt"
+    n = write_email_list(rows, emails_path)
 
     counts: dict[str, int] = {}
     for r in rows:
         counts[r.category] = counts.get(r.category, 0) + 1
     print(f"[LinkThief] categories: {counts}")
     print(f"[LinkThief] CSV: {csv_path}")
+    print(f"[LinkThief] email list ({n}): {emails_path}")
     return csv_path
 
 
@@ -318,7 +385,7 @@ def _get_api_key(cli_key: str | None) -> str:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
-        description="LinkThief — LinkedIn-to-email enumeration via SerpAPI "
+        description="LinkThief, LinkedIn-to-email enumeration via SerpAPI "
                     "(discovery only; use only with authorization).",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--business", help="Business name exactly as it appears on "
@@ -326,10 +393,10 @@ def main(argv=None) -> int:
     p.add_argument("--email-domain", default="",
                    help="Corporate email domain for generated addresses "
                         "(e.g. acme.com).")
-    p.add_argument("--format", dest="email_format", default="{first}.{last}",
+    p.add_argument("--format", dest="email_format", default=None,
                    help="Email format. Tokens: {first} {last} {f} {l}. "
-                        "e.g. {f}{last}=jsmith  {first}.{last}=john.smith "
-                        "(default: {first}.{last}).")
+                        "e.g. {f}{last}=jsmith, {first}.{last}=john.smith. "
+                        "Omit to generate the common patterns for every name.")
     p.add_argument("--out", default="./linkthief_out",
                    help="Output directory (default: ./linkthief_out).")
     p.add_argument("--max-results", type=int, default=300,
@@ -347,21 +414,22 @@ def main(argv=None) -> int:
                    help="Assume yes to confirmation prompts (automation).")
     args = p.parse_args(argv)
 
-    if serp_search is None:
-        print("ERROR: serpapi module not found. Install with:\n"
-              "    pip install google-search-results", file=sys.stderr)
+    if serpapi is None:
+        print("ERROR: serpapi not installed. Install with:\n"
+              "    pip install serpapi", file=sys.stderr)
         return 2
 
     api_key = _get_api_key(args.api_key)
     if not api_key:
         print("ERROR: no SerpAPI key provided.", file=sys.stderr)
         return 2
+    client = make_client(api_key)
 
     if args.discover_company:
         if not args.domain:
             print("ERROR: --discover-company requires --domain.", file=sys.stderr)
             return 2
-        url = discover_company_url(args.domain, api_key, args.business or "",
+        url = discover_company_url(client, args.domain, args.business or "",
                                    assume_yes=args.yes)
         print(url or "(none)")
         return 0 if url else 1
@@ -380,8 +448,15 @@ def main(argv=None) -> int:
         except EOFError:
             args.email_domain = ""
 
-    process(args.business, args.email_domain, args.email_format, api_key,
-            args.out, max_results=args.max_results, sleep_s=args.sleep)
+    if args.email_format:
+        formats = [args.email_format]
+    else:
+        formats = DEFAULT_FORMATS
+        print("[LinkThief] no --format given; generating patterns: "
+              + ", ".join(formats))
+
+    process(client, args.business, args.email_domain, formats, args.out,
+            max_results=args.max_results, sleep_s=args.sleep)
     return 0
 
 
