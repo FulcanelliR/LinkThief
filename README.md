@@ -36,7 +36,7 @@ silently. The messy ones are flagged for review rather than guessed.
   surnames (`jose-de-la-cruz` to `jose` / `de la cruz`).
 - **Email formats.** Pass one format with `--format`, or omit it to generate the common
   patterns for every name.
-- **Spray list.** A plain `..._emails.txt` of every generated address, de-duplicated and
+- **List.** A plain `..._emails.txt` of every generated address, de-duplicated and
   sorted, is written next to the CSV.
 - **Company-page discovery.** Optionally find a company's `linkedin.com/company/<slug>`
   page from its domain, filtering out `/in/` profiles and `/jobs/` posts.
@@ -127,7 +127,7 @@ highest-confidence addresses are at the top and the rejected URLs (for manual re
 at the bottom.
 
 **`linkthief_<business>_emails.txt`**: every generated address, one per line,
-de-duplicated and sorted. This is the spray list, and it includes every pattern when
+de-duplicated and sorted. This is the list, and it includes every pattern when
 `--format` is omitted.
 
 ---
@@ -160,7 +160,7 @@ When `--format` is omitted, LinkThief generates: `{first}.{last}`, `{f}{last}`,
 4. Renders candidate email(s) from the parsed name, using your format or the common
    patterns.
 5. Writes everything, including rejected URLs with reasons, to an auditable CSV plus a
-   plain spray list.
+   plain list.
 
 ---
 
