@@ -1,3 +1,8 @@
+<p align="center">
+  <img src="LinkThief.gif" alt="LinkThief" width="400" />
+</p>
+
+
 # LinkThief
 
 **LinkedIn-to-email enumeration via SerpAPI.**
