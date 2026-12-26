@@ -41,6 +41,8 @@ Usage:
 Author: Fulcanelli Rosetta
 License: GNU Affero General Public License v3.0 (AGPL-3.0). See LICENSE.
 """
+# Portions adapted from SirPapiSearch (https://github.com/clayhax/SirPapiSearch)
+# Copyright (c) 2026 clayhax. MIT License, see THIRD_PARTY_LICENSES.
 from __future__ import annotations
 
 import argparse

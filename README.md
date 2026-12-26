@@ -218,3 +218,6 @@ purpose.
 ## License
 
 Released under the GNU Affero General Public License v3.0 (AGPL-3.0). See [LICENSE](LICENSE).
+
+Portions adapted from [SirPapiSearch](https://github.com/clayhax/SirPapiSearch) by clayhax,
+used under the MIT License. See [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
