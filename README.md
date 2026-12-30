@@ -1,6 +1,8 @@
 # LinkThief
 
-<img src="LinkThief.gif" alt="LinkThief">
+<p align="center">
+  <img src="thief.gif" alt="Thief" width="400" />
+</p>
 
 `nemini confidite`
 
