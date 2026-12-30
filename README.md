@@ -182,3 +182,5 @@ Keys come from the environment. None are stored in code or in this repo.
 
 **Author:** Fulcanelli Rosetta
 **License:** GNU Affero General Public License v3.0 (AGPL-3.0). See `LICENSE`.
+**Third-party data:** the bundled name lists are public-domain U.S. Census / SSA
+data. See `THIRD_PARTY_NOTICES.md`.
