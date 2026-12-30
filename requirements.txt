@@ -1,0 +1,8 @@
+serpapi>=1.1.1
+requests
+beautifulsoup4
+
+# Optional: --dossier photo matching (perceptual same-image confirm). Without
+# these, the dossier still runs and falls back to name-scoring (no photo confirm).
+# ImageHash pulls in Pillow + numpy; dHash is used, so SciPy is NOT required.
+imagehash>=4.3.1
