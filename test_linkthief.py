@@ -256,7 +256,7 @@ class SeamFallbackTests(unittest.TestCase):
     def test_hits_via_seam_builds_profiles_and_filters(self):
         import LinkThief as L
         orig = L.orc.divine
-        L.orc.divine = lambda q, cfg=None, max_results=100: [
+        L.orc.divine = lambda q, cfg=None, max_results=100, provider="", on_call=None: [
             {"link": URL + "jane-smith", "title": "Jane Smith - Eng - Full Lab | LinkedIn",
              "snippet": ""},
             {"link": "https://example.com/not-a-profile", "title": "x", "snippet": ""},
@@ -268,6 +268,55 @@ class SeamFallbackTests(unittest.TestCase):
         self.assertEqual(len(hits), 1)          # non-/in/ URL filtered out
         self.assertIn("jane-smith", hits[0].url)
         self.assertEqual(hits[0].title, "Jane Smith - Eng - Full Lab | LinkedIn")
+
+
+class FanOutTests(unittest.TestCase):
+    def test_all_engines_fires_each_provider_and_dedupes(self):
+        import LinkThief as L
+
+        class Cfg:   # only available() is used by the fan-out
+            def available(self):
+                return ["serper", "brave", "duckduckgo"]
+
+        fired = []
+        per_provider = {
+            "serper": [{"link": URL + "jane-doe", "title": "Jane", "snippet": ""}],
+            "brave": [{"link": URL + "jane-doe", "title": "Jane", "snippet": ""},   # dup across engines
+                      {"link": URL + "bob-roe", "title": "Bob", "snippet": ""}],
+            "duckduckgo": [{"link": URL + "amy-fox", "title": "Amy", "snippet": ""}],
+        }
+
+        def fake_divine(q, cfg=None, max_results=100, provider="", on_call=None):
+            fired.append(provider)
+            return per_provider.get(provider, [])
+
+        orig = L.orc.divine
+        L.orc.divine = fake_divine
+        try:
+            hits = L.glean_via_seam("Full Lab", Cfg(), max_results=0, all_engines=True)
+        finally:
+            L.orc.divine = orig
+        self.assertEqual(fired, ["serper", "brave", "duckduckgo"])   # every keyed engine fired
+        urls = sorted(h.url for h in hits)
+        self.assertEqual(urls, sorted([URL + "jane-doe", URL + "bob-roe", URL + "amy-fox"]))
+        self.assertEqual(len(urls), 3)                               # the cross-engine dup collapsed
+
+    def test_single_mode_uses_one_unforced_pass(self):
+        import LinkThief as L
+        fired = []
+
+        def fake_divine(q, cfg=None, max_results=100, provider="", on_call=None):
+            fired.append(provider)
+            return [{"link": URL + "jane-doe", "title": "Jane", "snippet": ""}]
+
+        orig = L.orc.divine
+        L.orc.divine = fake_divine
+        try:
+            hits = L.glean_via_seam("Full Lab", L.orc.OracleConfig(), all_engines=False)
+        finally:
+            L.orc.divine = orig
+        self.assertEqual(fired, [""])        # one pass, provider unforced (first-usable + fallback)
+        self.assertEqual(len(hits), 1)
 
 
 class ObfuscatedTests(unittest.TestCase):

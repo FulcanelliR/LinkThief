@@ -817,23 +817,34 @@ def divine_linkedin(client, business: str, max_results: int,
     return hits
 
 
-def glean_via_seam(business: str, cfg, max_results: int = 100) -> list[Hit]:
-    """Fallback discovery through the shared provider seam (Tavily / Brave /
-    DuckDuckGo) when SerpAPI is unavailable. Identity still comes from the title;
-    the profile 'extensions' SerpAPI exposes are not available from these
-    providers, so profile_details is thinner on this path. URL recovery still
-    canonicalizes each link."""
+def glean_via_seam(business: str, cfg, max_results: int = 100,
+                   all_engines: bool = False) -> list[Hit]:
+    """Discovery through the shared provider seam. Identity still comes from the
+    title; the profile 'extensions' SerpAPI exposes are not available here, so
+    profile_details is thinner on this path. URL recovery canonicalizes each link,
+    and results are deduped by canonical profile URL.
+
+    By default one provider answers (first usable by key, with fallback). With
+    all_engines=True the query fans out to EVERY keyed provider and the results are
+    merged, so overlap across engines is collapsed by the same dedup."""
     query = f'site:linkedin.com/in "{business}"'
+    cap = max_results if max_results > 0 else 1000
     seen: set[str] = set()
     hits: list[Hit] = []
-    for res in orc.divine(query, cfg,
-                          max_results=(max_results if max_results > 0 else 1000)):
-        link = (res.get("link") or "").strip()
-        canon = revive_profile_url({"link": link}) or link
-        if "linkedin.com/in/" in canon and canon not in seen:
-            seen.add(canon)
-            hits.append(Hit(url=canon, title=res.get("title", ""),
-                            snippet=res.get("snippet", "")))
+    passes = cfg.available() if all_engines else [None]
+    for provider in passes:
+        try:
+            results = orc.divine(query, cfg, max_results=cap,
+                                 provider=(provider or ""))
+        except Exception:  # noqa: BLE001 - one dead engine must not sink the fan-out
+            results = []
+        for res in results:
+            link = (res.get("link") or "").strip()
+            canon = revive_profile_url({"link": link}) or link
+            if "linkedin.com/in/" in canon and canon not in seen:
+                seen.add(canon)
+                hits.append(Hit(url=canon, title=res.get("title", ""),
+                                snippet=res.get("snippet", "")))
     return hits
 
 
@@ -889,14 +900,16 @@ def _fetch_bytes(url: str, timeout: float = 15.0) -> "bytes | None":
 def transmute(client, business: str, email_domain: str, formats: list[str],
             outdir, max_results: int = 0, sleep_s: float | None = None,
             country: str = "us", provider_cfg=None,
-            dossier: bool = False, seam_cfg=None) -> Path:
+            dossier: bool = False, seam_cfg=None,
+            all_engines: bool = False) -> Path:
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     raw: list[dict] = []
     if client is not None:
         hits = divine_linkedin(client, business, max_results, sleep_s, raw, country)
     else:
-        hits = glean_via_seam(business, provider_cfg, max_results)
+        hits = glean_via_seam(business, provider_cfg, max_results,
+                              all_engines=all_engines)
     print(f"[LinkThief] {len(hits)} unique LinkedIn URLs")
     rows = coagula_rows(hits, formats, email_domain, business)
     safe = re.sub(r"[^\w.-]+", "_", business).strip("_") or "business"
@@ -981,6 +994,11 @@ def ignite(argv=None) -> int:
                         "everyone found, plus a deep OSINT pass (talks/publications/"
                         "social/GitHub) for high-rank titles (President/VP/C/D-level/"
                         "manager/IT).")
+    p.add_argument("--all-engines", action="store_true",
+                   help="Fan the query out to EVERY keyed provider and merge the "
+                        "results (deduped by profile URL) instead of using just one. "
+                        "Uses normalized seam results, so SerpAPI's rich profile "
+                        "extensions are not included in this mode.")
     args = p.parse_args(argv)
 
     order = tuple(e.strip() for e in (args.engines or "").split(",") if e.strip()) or None
@@ -996,7 +1014,8 @@ def ignite(argv=None) -> int:
     cfg = orc.OracleConfig(order=order, **_kw)
     active = orc.active_oracle(cfg)
     # The rich path (profile extensions) needs the serpapi SDK + a key.
-    serpapi_rich = active == "serpapi" and serpapi is not None and bool(cfg.serpapi_key)
+    serpapi_rich = (active == "serpapi" and serpapi is not None
+                    and bool(cfg.serpapi_key) and not args.all_engines)
 
     if args.discover_company:
         if serpapi is None or not cfg.serpapi_key:
@@ -1044,10 +1063,14 @@ def ignite(argv=None) -> int:
                 formats, args.out, max_results=args.max_results, sleep_s=args.sleep,
                 country=args.country, dossier=args.dossier, seam_cfg=cfg)
     else:
-        print(f"[LinkThief] SerpAPI not active; using fallback provider: {active}")
+        if args.all_engines:
+            print("[LinkThief] fan-out across all keyed providers: "
+                  + ", ".join(cfg.available()))
+        else:
+            print(f"[LinkThief] SerpAPI not active; using fallback provider: {active}")
         transmute(None, args.business, args.email_domain, formats, args.out,
                 max_results=args.max_results, provider_cfg=cfg,
-                dossier=args.dossier, seam_cfg=cfg)
+                dossier=args.dossier, seam_cfg=cfg, all_engines=args.all_engines)
     return 0
 
 

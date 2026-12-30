@@ -1,5 +1,7 @@
 # LinkThief
 
+![LinkThief](LinkThief.gif)
+
 `nemini confidite`
 
 **LinkedIn to corporate email. Authorized recon only.**
@@ -17,7 +19,8 @@ LinkThief runs one query, `site:linkedin.com/in "<business>"`, and keeps only th
 honors a `site:` filter and returns LinkedIn profiles. The query fans out through a
 shared seam (`oracle.py`): set one key and that is the engine, set several and they
 run in preference order with fallback, so one dead provider does not kill the run.
-DuckDuckGo needs no key.
+DuckDuckGo needs no key. By default one provider answers; pass `--all-engines` to
+fire every keyed provider at once and merge the results, deduped by profile URL.
 
 **Harvest engines (what you actually want):**
 
@@ -130,6 +133,9 @@ python3 LinkThief.py --business "Full Lab" --email-domain full-lab.com --format 
 # pick the provider order:
 python3 LinkThief.py --business "Full Lab" --email-domain full-lab.com --engines serper,brave
 
+# fire every provider you have a key for and merge, deduped:
+python3 LinkThief.py --business "Full Lab" --email-domain full-lab.com --all-engines
+
 # build dossiers on the way through:
 python3 LinkThief.py --business "Full Lab" --email-domain full-lab.com --dossier
 
@@ -139,9 +145,9 @@ python3 LinkThief.py --discover-company --domain full-lab.com
 
 Flags: `--business`, `--email-domain`, `--format` (omit for the common patterns),
 `--out` (default `./linkthief_out`), `--max-results` (**default 0 = no cap**: pages
-until the provider runs dry, set a number to bound it), `--engines`, `--api-key`
-(else env), `--country`, `--sleep`, `--dossier`, `--discover-company`, `--domain`,
-`--yes` (unattended).
+until the provider runs dry, set a number to bound it), `--engines`, `--all-engines` (fan out to every keyed
+provider, deduped), `--api-key` (else env), `--country`, `--sleep`, `--dossier`,
+`--discover-company`, `--domain`, `--yes` (unattended).
 
 Email-format tokens: `{first}` `{last}` `{f}` `{l}`. So `{f}{last}` gives `jsmith`,
 `{first}.{last}` gives `john.smith`.
